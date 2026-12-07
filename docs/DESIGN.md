@@ -21,6 +21,7 @@
 | 船程疲劳与反深度护栏 | 执行水面休息时间惩罚、反深度剖面拦截与疲劳衰减 | `POST /api/v1/diving/fatigue/dampen` | `src/diving_site_rank/boat_fatigue_damper/fatigue_guard.py` `src/diving_site_rank/boat_fatigue_damper/contracts.py` `src/diving_site_rank/boat_fatigue_damper/service.py` | `tests/test_boat_fatigue_damper.py` |
 | 策略版本 WAL 与失效传播 | 提交新版潮汐/配额策略并联动清空下游三模块缓存 | `POST /api/v1/diving/policy/update` | `src/diving_site_rank/dive_policy_versioner/dive_wal.py` `src/diving_site_rank/dive_policy_versioner/contracts.py` `src/diving_site_rank/dive_policy_versioner/service.py` | `tests/test_dive_policy_versioner.py` |
 | 重排审计日志与对账 | 记录每次精排清单、OOD 拒识统计与守恒率汇总 | `GET /api/v1/diving/journal` | `src/diving_site_rank/diving_rerank_journal/dive_journal.py` `src/diving_site_rank/diving_rerank_journal/contracts.py` `src/diving_site_rank/diving_rerank_journal/service.py` | `tests/test_diving_rerank_journal.py` |
+| 潜船约位与配额挪用 | 船期/潜点席位库存、幂等约位回执、最后一席并发确权、持证候位感知的深度配额挪用并回灌精排清单 | `POST /api/v1/diving/boat/trips` `GET /api/v1/diving/boat/trips/{trip_id}` `POST /api/v1/diving/boat/bookings` `POST /api/v1/diving/boat/waitlist` `POST /api/v1/diving/boat/reallocate`；`/rerank` 携带 `boat_trip`/`boat_trip_id` | `src/diving_site_rank/boat_booking/contracts.py` `src/diving_site_rank/boat_booking/booking_store.py` `src/diving_site_rank/boat_booking/quota_reallocation.py` `src/diving_site_rank/boat_booking/service.py` | `tests/test_boat_booking.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,6 +37,8 @@
 | 置信度校准与分布外拒识 | 出现非水域高温、超 120 米不可能深度、NaN 或未知潜证的 OOD 查询；直觉处理易导致：未校准 Logits 直接当置信度放行异常样本进入终排单 | 执行物理边界 + 标准化特征能量门限拒识并做温度缩放 ECE 校准 | `src/diving_site_rank/dive_cert_scorer/cert_utility.py:119` | `tests/test_dive_cert_scorer.py::TestDiveCertScorer::test_ood_and_impossible_depth_rejection` |
 | 单条与拼批推理结果一致性 | 长短潜点列表拼批推理时 Padding 假行污染有效潜点概率；直觉处理易导致：跨样本归约或未掩码填充位拉偏 `max` 与归一化分母 | 按单查询锁定统计量并在每步严格传递 `valid_mask`，`batch=1` 与 `batch=8` 误差 `<1e-6` | `src/diving_site_rank/dive_cert_scorer/service.py:208` | `tests/test_dive_cert_scorer.py::TestDiveCertScorer::test_batch_invariance_padded_vs_unpadded` |
 | 版本与参数变更缓存自动失效 | 修改潮汐窗口或深度配额策略后，下游缓存仍返回旧版特征分；直觉处理易导致：使用裸 `site_id` 作缓存键导致策略升级后出现陈旧复用 | 缓存键绑定 `(edition_id, config_hash)`，策略更新时显式失效三模块缓存并写审计 | `src/diving_site_rank/dive_policy_versioner/service.py:96` | `tests/test_dive_policy_versioner.py::TestDivePolicyVersioner::test_policy_update_invalidates_all_three_downstream_caches` |
+| 最后一席并发确权与超时重试幂等 | 不同潜客同时提交约位争抢最后一席；同一笔已确认约位超时重试可能重复占座；直觉处理易导致：先查后插产生超卖，或重试生成第二张回执 | 单事务 `BEGIN IMMEDIATE` + 条件更新 `booked_seats+?<=total_seats`（`rowcount` 判定）+ `UNIQUE(idempotency_key)`；同键回读原回执并标记 `replayed`，进程内 `RLock` 兜底 | `src/diving_site_rank/boat_booking/booking_store.py:confirm_booking_atomic` | `tests/test_boat_booking.py::TestConcurrentLastSeat`、`TestIdempotentRetry` |
+| 配额挪用挤掉持证候位 / 波及已确认约位 | 深水候选被持证规则拦空后把深度配额让给浅水可减少空座，但若存在等深水位的持证潜客或已确认约位，挪用会造成挤出或超卖 | 按船期实时约位快照裁决：该深度带有持证候位则 `HOLD_FOR_WAITLIST` 保留配额；否则 `REALLOCATE` 并按可吸收容量守恒转移；终选限定在 `remaining_seats>0` 的在船潜点，确认回执只读保护 | `src/diving_site_rank/boat_booking/quota_reallocation.py:decide_quota_reallocation` | `tests/test_boat_booking.py::TestPipelineBoatIntegration` |
 
 ## 4. 核心不变式与一致性约束
 

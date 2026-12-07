@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .boat_fatigue_damper import (
     BoatFatigueDamperService,
@@ -15,12 +16,18 @@ from .boat_fatigue_damper import (
     DiverFatigueState,
     FatiguePolicy,
 )
+from .boat_booking import (
+    BoatBookingService,
+    BoatTripSpec,
+    BookingRequest,
+)
 from .core import MarineSQLiteStore
 from .depth_quota_allocator import (
     DepthQuotaAllocatorService,
     QuotaCandidate,
     classify_depth_band,
 )
+from .depth_quota_allocator.depth_quota import select_sites_under_quotas
 from .dive_cert_scorer import (
     CertSafetyRule,
     DiveCertScorerService,
@@ -71,6 +78,9 @@ class PipelineExecutionResult:
     final_slate: list[dict[str, Any]]
     quality: dict[str, Any]
     journal_entry_id: int
+    boat_trip_id: str | None = None
+    boat: dict[str, Any] | None = None
+    quota_reallocation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize execution result to JSON-friendly dictionary."""
@@ -125,6 +135,7 @@ class DivingRankPipeline:
             )
         )
         self.journal_service = DivingRerankJournalService(store=self.store)
+        self.boat_booking_service = BoatBookingService(store=self.store)
         self.policy_service = DivePolicyVersionerService(
             store=self.store,
             base_policy=self.base_policy,
@@ -133,6 +144,107 @@ class DivingRankPipeline:
             quota_service=self.quota_service,
             journal_service=self.journal_service,
         )
+
+    def _resolve_boat_context(
+        self,
+        payload: dict[str, Any],
+        cand_by_id: dict[str, Any],
+    ) -> tuple[str, BoatTripSpec | None, list[dict[str, Any]]]:
+        """Resolve the same-boat trip context for a rerank request.
+
+        Returns ``(trip_id, registered_spec_or_None, inline_waitlist_seeds)``.
+
+        Accepted payload shapes (all optional):
+
+        * ``boat_trip``: inline trip spec (registered/upserted before ranking);
+        * ``boat``: either an inline trip spec (``{"trip_id": ..., "sites": ...}``)
+          or a wrapper ``{"trip": {...}}`` / reference ``{"trip_id": ...}``;
+        * ``boat_trip_id`` / ``trip_id``: reference to a trip registered via the
+          boat booking API or a previous inline rerank;
+        * ``boat_waitlist`` / ``waitlist``: optional waitlist seed entries that
+          are inserted before the quota decision (scenario self-containment).
+
+        Site specs missing depth metadata are enriched from the ranked candidates
+        so band accounting stays consistent with the depth classifier.
+        """
+        inline_raw: dict[str, Any] | None = None
+        reference_id: str | None = None
+
+        if isinstance(payload.get("boat_trip"), dict):
+            inline_raw = payload["boat_trip"]
+        elif isinstance(payload.get("boat_trip"), str) and payload["boat_trip"].strip():
+            reference_id = payload["boat_trip"].strip()
+        boat_block = payload.get("boat")
+        if isinstance(boat_block, dict):
+            if isinstance(boat_block.get("trip"), dict):
+                inline_raw = boat_block["trip"]
+            elif boat_block.get("sites") or boat_block.get("site_inventory") or boat_block.get("inventory"):
+                inline_raw = boat_block
+            elif boat_block.get("trip_id"):
+                reference_id = str(boat_block["trip_id"])
+        elif isinstance(boat_block, str) and boat_block.strip():
+            reference_id = boat_block.strip()
+
+        boat_booking_block = payload.get("boat_booking")
+        if inline_raw is None and reference_id is None and isinstance(boat_booking_block, dict):
+            if boat_booking_block.get("sites") or boat_booking_block.get("site_inventory"):
+                inline_raw = boat_booking_block
+            elif boat_booking_block.get("trip_id"):
+                reference_id = str(boat_booking_block["trip_id"])
+        elif isinstance(boat_booking_block, str) and boat_booking_block.strip() and not reference_id:
+            reference_id = boat_booking_block.strip()
+
+        if payload.get("boat_trip_id"):
+            reference_id = str(payload["boat_trip_id"])
+        elif payload.get("trip_id") and not inline_raw:
+            reference_id = str(payload["trip_id"])
+
+        waitlist_seeds: list[dict[str, Any]] = []
+        if isinstance(payload.get("boat_waitlist"), list):
+            waitlist_seeds = [dict(item) for item in payload["boat_waitlist"] if isinstance(item, dict)]
+        if isinstance(payload.get("waitlist"), list) and not waitlist_seeds:
+            waitlist_seeds = [dict(item) for item in payload["waitlist"] if isinstance(item, dict)]
+        if isinstance(boat_block, dict) and isinstance(boat_block.get("waitlist"), list):
+            waitlist_seeds.extend(dict(item) for item in boat_block["waitlist"] if isinstance(item, dict))
+
+        if inline_raw is not None:
+            raw_sites = list(inline_raw.get("sites", inline_raw.get("site_inventory", inline_raw.get("inventory", ()))))
+            enriched_sites: list[dict[str, Any]] = []
+            for raw_site in raw_sites:
+                site = dict(raw_site)
+                sid = str(site["site_id"])
+                candidate = cand_by_id.get(sid)
+                if candidate is not None:
+                    site.setdefault("max_depth_m", candidate.max_depth_m)
+                    site.setdefault("terrain", candidate.terrain)
+                    if not site.get("depth_band"):
+                        site["depth_band"] = classify_depth_band(candidate.max_depth_m)
+                enriched_sites.append(site)
+            spec_payload = dict(inline_raw)
+            spec_payload["sites"] = enriched_sites
+            spec = BoatTripSpec.from_dict(spec_payload)
+            registered = self.boat_booking_service.register_trip(spec)
+            return registered.trip_id, registered, waitlist_seeds
+
+        if reference_id:
+            spec = self.boat_booking_service.get_trip_spec(reference_id)
+            return reference_id, spec, waitlist_seeds
+
+        return "", None, waitlist_seeds
+
+    def _seed_waitlist(self, trip_id: str, seeds: Sequence[dict[str, Any]]) -> None:
+        """Insert inline waitlist seeds (idempotent via optional key)."""
+        for idx, seed in enumerate(seeds):
+            self.boat_booking_service.join_waitlist(
+                trip_id=trip_id,
+                diver_id=str(seed.get("diver_id") or seed.get("diver") or f"waiter_{idx}"),
+                diver_cert=str(seed.get("diver_cert", seed.get("cert", "AOW"))).upper(),
+                depth_band=str(seed["depth_band"]),
+                site_id=seed.get("site_id"),
+                idempotency_key=(
+                    str(seed["idempotency_key"]) if seed.get("idempotency_key") else f"seed:{trip_id}:{idx}:{seed['depth_band']}"
+                ),
+            )
 
     def run_rerank(self, payload: dict[str, Any]) -> PipelineExecutionResult:
         """Execute full ranking + tide decay + quota allocation + fatigue damping + MMR."""
@@ -207,11 +319,94 @@ class DivingRankPipeline:
             for sid in eligible_ids
             if not damped[sid].reverse_profile_blocked
         ]
-        slot_budget = min(top_k, max(0, len(quota_candidates))) if quota_candidates else 0
-        quota_sel = self.quota_service.allocate_and_select(quota_candidates, total_slots=slot_budget)
 
-        # Diversify over quota-permitted pool (or all non-reverse-blocked eligible sites if pool smaller).
-        pool_ids = list(quota_sel.selected_site_ids) if quota_sel.selected_site_ids else [qc.site_id for qc in quota_candidates]
+        # --- Boat-trip integration: intersect the ranking with the same boat's
+        # actual bookable sites/seats and apply booking-aware quota reallocation.
+        boat_trip_id, boat_spec, waitlist_seeds = self._resolve_boat_context(payload, cand_by_id)
+        boat_block: dict[str, Any] | None = None
+        reallocation_dict: dict[str, Any] | None = None
+        boat_avail_by_site: dict[str, Any] = {}
+        boat_diversify_top_k = top_k
+        journal_quota_plan: dict[str, int]
+        slot_conserved: bool
+
+        if boat_trip_id:
+            self._seed_waitlist(boat_trip_id, waitlist_seeds)
+            availability = self.boat_booking_service.availability(boat_trip_id)
+            boat_avail_by_site = availability.site_map()
+
+            boat_pool = [
+                qc
+                for qc in quota_candidates
+                if qc.site_id in boat_avail_by_site
+                and boat_avail_by_site[qc.site_id].remaining_seats > 0
+            ]
+            excluded_off_trip = [
+                qc.site_id for qc in quota_candidates if qc.site_id not in boat_avail_by_site
+            ]
+            excluded_sold_out = [
+                qc.site_id
+                for qc in quota_candidates
+                if qc.site_id in boat_avail_by_site
+                and boat_avail_by_site[qc.site_id].remaining_seats <= 0
+            ]
+
+            boat_budget = (
+                min(top_k, len(boat_pool), max(0, availability.remaining_seats)) if boat_pool else 0
+            )
+            boat_plan, _boat_conflicts = self.quota_service.allocate_slots(total_slots=boat_budget)
+            planned_quota = boat_plan.allocated_slots
+
+            # Candidate bands from the FULL raw query so cert-gated deep sites
+            # count as evidence for the release decision.
+            raw_candidate_bands = {classify_depth_band(c.max_depth_m) for c in candidates}
+            boat_eligible_bands = {qc.depth_band for qc in boat_pool}
+            boat_site_counts = Counter(qc.depth_band for qc in boat_pool)
+
+            decision = self.boat_booking_service.decide_quota_reallocation(
+                trip_id=boat_trip_id,
+                diver_cert=diver_cert,
+                planned_quota=planned_quota,
+                candidate_bands=raw_candidate_bands,
+                eligible_bands=boat_eligible_bands,
+                eligible_site_counts=dict(boat_site_counts),
+                destination_weights=self.base_policy.get("depth_band_weights"),
+            )
+            reallocation_dict = decision.to_dict()
+            selection_total = max(0, decision.selection_budget)
+            selected_ids = select_sites_under_quotas(
+                boat_pool,
+                decision.effective_quota,
+                total_slots=selection_total,
+            )
+            pool_ids = list(selected_ids) if selected_ids else [qc.site_id for qc in boat_pool]
+            boat_diversify_top_k = min(top_k, selection_total) if selection_total > 0 else top_k
+
+            journal_quota_plan = dict(planned_quota)
+            slot_conserved = bool(boat_plan.conserved and decision.conservation_ok)
+            boat_block = {
+                "trip_id": boat_trip_id,
+                "registered": boat_spec is not None,
+                "availability": availability.to_dict(),
+                "reallocation": reallocation_dict,
+                "excluded_off_trip_site_ids": excluded_off_trip,
+                "excluded_sold_out_site_ids": excluded_sold_out,
+            }
+        else:
+            slot_budget = min(top_k, max(0, len(quota_candidates))) if quota_candidates else 0
+            quota_sel = self.quota_service.allocate_and_select(
+                quota_candidates, total_slots=slot_budget
+            )
+
+            # Diversify over quota-permitted pool (or all non-reverse-blocked eligible sites if pool smaller).
+            pool_ids = (
+                list(quota_sel.selected_site_ids)
+                if quota_sel.selected_site_ids
+                else [qc.site_id for qc in quota_candidates]
+            )
+            journal_quota_plan = dict(quota_sel.plan.allocated_slots)
+            slot_conserved = bool(quota_sel.plan.conserved)
+
         terrain_inputs = [
             TerrainCandidate(
                 site_id=sid,
@@ -224,29 +419,91 @@ class DivingRankPipeline:
             )
             for sid in pool_ids
         ]
-        diversified = self.diversifier_service.diversify(terrain_inputs, top_k=top_k)
+        diversified = self.diversifier_service.diversify(terrain_inputs, top_k=boat_diversify_top_k)
 
         final_slate: list[dict[str, Any]] = []
         for slot in diversified.ranked_slots:
             sid = slot.site_id
-            final_slate.append(
-                {
-                    "rank": slot.rank,
-                    "site_id": sid,
-                    "terrain": slot.terrain,
-                    "depth_band": classify_depth_band(cand_by_id[sid].max_depth_m),
-                    "max_depth_m": cand_by_id[sid].max_depth_m,
-                    "matched_tide_window": tide_results[sid].matched_window_id,
-                    "tide_phase": tide_results[sid].phase_label,
-                    "effective_visibility_m": tide_results[sid].effective_visibility_m,
-                    "fatigue_multiplier": damped[sid].fatigue_multiplier,
-                    "mmr_score": slot.mmr_score,
-                    "window_penalty": slot.window_penalty,
-                }
+            slate_item: dict[str, Any] = {
+                "rank": slot.rank,
+                "site_id": sid,
+                "terrain": slot.terrain,
+                "depth_band": classify_depth_band(cand_by_id[sid].max_depth_m),
+                "max_depth_m": cand_by_id[sid].max_depth_m,
+                "matched_tide_window": tide_results[sid].matched_window_id,
+                "tide_phase": tide_results[sid].phase_label,
+                "effective_visibility_m": tide_results[sid].effective_visibility_m,
+                "fatigue_multiplier": damped[sid].fatigue_multiplier,
+                "mmr_score": slot.mmr_score,
+                "window_penalty": slot.window_penalty,
+            }
+            if boat_trip_id:
+                spot = boat_avail_by_site.get(sid)
+                slate_item.update(
+                    {
+                        "boat_trip_id": boat_trip_id,
+                        "bookable": bool(spot is not None and spot.remaining_seats > 0),
+                        "boat_site_total_seats": spot.total_seats if spot is not None else 0,
+                        "boat_site_booked_seats": spot.booked_seats if spot is not None else 0,
+                        "boat_site_remaining_seats": spot.remaining_seats if spot is not None else 0,
+                    }
+                )
+            final_slate.append(slate_item)
+
+        # Optional explicit booking embedded in the rerank request: confirm the
+        # requested site (or the top-ranked bookable site) atomically and attach
+        # the original receipt to the boat context. Idempotency key defaults to a
+        # stable key derived from run_id + site so timeout retries of the same
+        # rerank return the same receipt without double occupancy.
+        booking_receipt_dict: dict[str, Any] | None = None
+        booking_raw = payload.get("booking") or payload.get("booking_request")
+        if boat_trip_id and isinstance(booking_raw, dict) and booking_raw.get("diver_id"):
+            target_site = booking_raw.get("site_id") or (
+                final_slate[0]["site_id"] if final_slate else None
             )
+            idem_key = str(
+                booking_raw.get("idempotency_key")
+                or booking_raw.get("request_id")
+                or f"rerank:{run_id}:{target_site}"
+            )
+            booking_req = BookingRequest(
+                idempotency_key=idem_key,
+                trip_id=boat_trip_id,
+                diver_id=str(booking_raw["diver_id"]),
+                site_id=str(target_site) if target_site else None,
+                depth_band=booking_raw.get("depth_band"),
+                seats=int(booking_raw.get("seats", 1)),
+                diver_cert=str(booking_raw.get("diver_cert", diver_cert)).upper(),
+            )
+            receipt = self.boat_booking_service.confirm_booking(booking_req)
+            booking_receipt_dict = receipt.to_dict()
+            if boat_block is not None:
+                boat_block["booking_receipt"] = booking_receipt_dict
+                # Refresh availability snapshot after the confirmation so the
+                # response reflects the seat just consumed.
+                boat_block["availability"] = self.boat_booking_service.availability(
+                    boat_trip_id
+                ).to_dict()
 
         edition_id, config_hash, _ = self.policy_service.active_stamp
         quality_dict = asdict(diversified.quality)
+        journal_payload: dict[str, Any] = {
+            "query_id": query_id,
+            "diver_cert": diver_cert,
+            "final_site_ids": [s["site_id"] for s in final_slate],
+            "quota_plan": journal_quota_plan,
+            "ood_rejections": ood_rejections,
+            "quality": quality_dict,
+        }
+        if boat_trip_id:
+            journal_payload["boat"] = {
+                "trip_id": boat_trip_id,
+                "decision": reallocation_dict["decision"] if reallocation_dict else None,
+                "released_quota": reallocation_dict["released_quota"] if reallocation_dict else {},
+                "held_quota": reallocation_dict["held_quota"] if reallocation_dict else {},
+                "conservation_ok": slot_conserved,
+                "booking_receipt_id": (booking_receipt_dict or {}).get("receipt_id"),
+            }
         entry_id = self.journal_service.record_rerank_run(
             run_id=run_id,
             edition_id=edition_id,
@@ -254,15 +511,8 @@ class DivingRankPipeline:
             ndcg_at_k=diversified.quality.ndcg_at_k,
             ild_score=diversified.quality.ild_score,
             ood_rejected=len(ood_rejections) + (1 if cert_score.ood_query_rejected else 0),
-            slot_conserved=quota_sel.plan.conserved,
-            payload={
-                "query_id": query_id,
-                "diver_cert": diver_cert,
-                "final_site_ids": [s["site_id"] for s in final_slate],
-                "quota_plan": quota_sel.plan.allocated_slots,
-                "ood_rejections": ood_rejections,
-                "quality": quality_dict,
-            },
+            slot_conserved=slot_conserved,
+            payload=journal_payload,
         )
         return PipelineExecutionResult(
             run_id=run_id,
@@ -273,11 +523,14 @@ class DivingRankPipeline:
             ood_query_rejected=cert_score.ood_query_rejected,
             ood_query_reasons=cert_score.ood_query_reasons,
             ood_site_rejections=ood_rejections,
-            quota_plan=quota_sel.plan.allocated_slots,
-            slot_conserved=quota_sel.plan.conserved,
+            quota_plan=journal_quota_plan,
+            slot_conserved=slot_conserved,
             final_slate=final_slate,
             quality=quality_dict,
             journal_entry_id=entry_id,
+            boat_trip_id=boat_trip_id or None,
+            boat=boat_block,
+            quota_reallocation=reallocation_dict,
         )
 
     def apply_policy_update(self, payload: dict[str, Any]) -> dict[str, Any]:

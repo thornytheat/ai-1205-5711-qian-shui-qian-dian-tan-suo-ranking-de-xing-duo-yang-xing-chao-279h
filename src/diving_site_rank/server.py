@@ -12,6 +12,10 @@ from typing import Any, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from .boat_fatigue_damper import DiveSequenceCandidate, DiverFatigueState
+from .boat_booking import (
+    BoatBookingError,
+    BookingRequest,
+)
 from .dive_cert_scorer import DiveQueryBatchItem, candidate_from_dict
 from .pipeline import DivingRankPipeline
 from .reef_wreck_diversifier import TerrainCandidate
@@ -21,7 +25,7 @@ from .slacktide_vis_decay import TideDecayRequest
 ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "description": "Service liveness and active policy stamp"},
     {"method": "GET", "path": "/routes", "description": "Available API endpoint catalog"},
-    {"method": "POST", "path": "/api/v1/diving/rerank", "description": "Full end-to-end diving site rerank pipeline"},
+    {"method": "POST", "path": "/api/v1/diving/rerank", "description": "Full end-to-end diving site rerank pipeline (boat-trip aware)"},
     {"method": "POST", "path": "/api/v1/diving/cert/score", "description": "M1 batch-invariant cert & OOD scoring"},
     {"method": "POST", "path": "/api/v1/diving/tide/decay", "description": "M2 half-open slack-tide visibility decay"},
     {"method": "POST", "path": "/api/v1/diving/terrain/diversify", "description": "M3 terrain MMR & safe NDCG/ILD"},
@@ -29,6 +33,13 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/diving/fatigue/dampen", "description": "M5 boat fatigue & reverse-profile damping"},
     {"method": "POST", "path": "/api/v1/diving/policy/update", "description": "M6 policy WAL update & cache invalidation"},
     {"method": "GET", "path": "/api/v1/diving/journal", "description": "M7 rerank journal entries & aggregate metrics"},
+    {"method": "POST", "path": "/api/v1/diving/boat/trips", "description": "Register/upsert a dive-boat trip with per-site seat inventory"},
+    {"method": "GET", "path": "/api/v1/diving/boat/trips/{trip_id}", "description": "Boat trip availability, booked seats, and waitlist demand"},
+    {"method": "POST", "path": "/api/v1/diving/boat/bookings", "description": "Atomic idempotent boat seat confirmation (last-seat safe)"},
+    {"method": "POST", "path": "/api/v1/diving/boat/book", "description": "Alias for POST /api/v1/diving/boat/bookings"},
+    {"method": "POST", "path": "/api/v1/diving/boat/waitlist", "description": "Join the certified depth-band waitlist for a boat trip"},
+    {"method": "GET", "path": "/api/v1/diving/boat/waitlist", "description": "List waitlist entries and certified demand per depth band"},
+    {"method": "POST", "path": "/api/v1/diving/boat/reallocate", "description": "Boat-booking-aware depth quota reallocation decision"},
 ]
 
 
@@ -90,6 +101,73 @@ class DivingHTTPHandler(BaseHTTPRequestHandler):
             )
             summary = asdict(self.pipeline.journal_service.summarize(edition_id=edition_id))
             self._send_json(HTTPStatus.OK, {"entries": entries, "summary": summary})
+            return
+
+        if parsed.path in (
+            "/api/v1/diving/boat/bookings",
+            "/api/v1/diving/boat/reservations",
+            "/api/v1/diving/bookings",
+        ):
+            qs = parse_qs(parsed.query)
+            trip_id = qs.get("trip_id", [None])[0]
+            diver_id = qs.get("diver_id", [None])[0]
+            limit = int(qs.get("limit", ["100"])[0])
+            receipts = self.pipeline.boat_booking_service.list_bookings(
+                trip_id=trip_id, diver_id=diver_id, limit=limit
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {"bookings": [r.to_dict() for r in receipts], "count": len(receipts)},
+            )
+            return
+
+        if parsed.path == "/api/v1/diving/boat/waitlist":
+            qs = parse_qs(parsed.query)
+            trip_id = qs.get("trip_id", [None])[0]
+            depth_band = qs.get("depth_band", [None])[0]
+            if not trip_id:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "validation_error", "detail": "query parameter trip_id is required"},
+                )
+                return
+            entries = self.pipeline.boat_booking_service.list_waitlist(
+                trip_id=trip_id, depth_band=depth_band
+            )
+            demand = self.pipeline.boat_booking_service.waitlist_demand(trip_id)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "trip_id": trip_id,
+                    "waitlist_demand": demand,
+                    "entries": [e.to_dict() for e in entries],
+                },
+            )
+            return
+
+        if parsed.path == "/api/v1/diving/boat/trips":
+            trips = self.pipeline.boat_booking_service.list_trips()
+            self._send_json(
+                HTTPStatus.OK,
+                {"trips": [t.to_dict() for t in trips], "count": len(trips)},
+            )
+            return
+
+        boat_trip_prefixes = ("/api/v1/diving/boat/trips/", "/api/v1/diving/boat/trip/")
+        matched_prefix = next((p for p in boat_trip_prefixes if parsed.path.startswith(p)), None)
+        if matched_prefix is not None:
+            trip_id = parsed.path[len(matched_prefix):].strip("/")
+            if not trip_id or "/" in trip_id:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": parsed.path}
+                )
+                return
+            try:
+                availability = self.pipeline.boat_booking_service.availability(trip_id)
+            except BoatBookingError as exc:
+                self._send_json(exc.http_status, {"error": exc.code, "detail": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, availability.to_dict())
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": parsed.path})
@@ -198,7 +276,89 @@ class DivingHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, report)
                 return
 
+            if parsed.path in (
+                "/api/v1/diving/boat/trips",
+                "/api/v1/diving/boat/trip",
+                "/api/v1/diving/boat/trips/register",
+                "/api/v1/diving/boat/trips/create",
+                "/api/v1/diving/boat/trip/create",
+            ):
+                trip_payload = body.get("trip", body) if isinstance(body.get("trip"), dict) else body
+                spec = self.pipeline.boat_booking_service.register_trip(trip_payload)
+                availability = self.pipeline.boat_booking_service.availability(spec.trip_id)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"trip": spec.to_dict(), "availability": availability.to_dict()},
+                )
+                return
+
+            if parsed.path in (
+                "/api/v1/diving/boat/bookings",
+                "/api/v1/diving/boat/booking",
+                "/api/v1/diving/boat/book",
+                "/api/v1/diving/boat/reserve",
+                "/api/v1/diving/boat/reservations",
+                "/api/v1/diving/boat/seats",
+                "/api/v1/diving/boat/seat",
+                "/api/v1/diving/bookings",
+            ):
+                booking_payload = body.get("booking", body) if isinstance(body.get("booking"), dict) else body
+                request = BookingRequest.from_dict(booking_payload)
+                receipt, replayed = self.pipeline.boat_booking_service.confirm_booking_with_replay(request)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": receipt.status,
+                        "replayed": replayed,
+                        "idempotent_replay": replayed,
+                        "receipt": receipt.to_dict(),
+                    },
+                )
+                return
+
+            if parsed.path in ("/api/v1/diving/boat/waitlist", "/api/v1/diving/boat/waitlist/join"):
+                entry = self.pipeline.boat_booking_service.add_waitlist_entry(body)
+                self._send_json(HTTPStatus.OK, {"status": entry.status, "entry": entry.to_dict()})
+                return
+
+            if parsed.path in (
+                "/api/v1/diving/boat/reallocate",
+                "/api/v1/diving/boat/quota/reallocate",
+                "/api/v1/diving/quota/reallocate",
+                "/api/v1/diving/quota/reallocation",
+            ):
+                trip_id = str(body["trip_id"])
+                diver_cert = str(body.get("diver_cert", "AOW")).upper()
+                planned_quota = body.get("planned_quota") or body.get("quota") or {}
+                candidates = body.get("candidates")
+                if candidates:
+                    reconciliation = self.pipeline.boat_booking_service.reconcile_slate(
+                        trip_id=trip_id,
+                        diver_cert=diver_cert,
+                        candidates=candidates,
+                        top_k=int(body.get("top_k", 8)),
+                        weights=body.get("weights"),
+                    )
+                    self._send_json(HTTPStatus.OK, reconciliation.to_dict())
+                    return
+                decision = self.pipeline.boat_booking_service.decide_quota_reallocation(
+                    trip_id=trip_id,
+                    diver_cert=diver_cert,
+                    planned_quota=planned_quota,
+                    candidate_bands=body.get("candidate_bands", ()),
+                    eligible_bands=body.get("eligible_bands", ()),
+                    eligible_site_counts=body.get("eligible_site_counts"),
+                    destination_weights=body.get("weights"),
+                )
+                self._send_json(HTTPStatus.OK, decision.to_dict())
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": parsed.path})
+        except BoatBookingError as exc:
+            self._send_json(
+                exc.http_status,
+                {"error": exc.code, "detail": str(exc), "details": exc.details},
+            )
         except (KeyError, ValueError, TypeError) as exc:
             self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "validation_error", "detail": str(exc)})
         except Exception as exc:  # pragma: no cover

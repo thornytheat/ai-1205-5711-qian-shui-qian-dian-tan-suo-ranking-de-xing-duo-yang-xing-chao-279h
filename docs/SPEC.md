@@ -11,6 +11,7 @@
 | `boat_fatigue_damper` | `DiveSequenceCandidate`, `DiverFatigueState`, `FatiguePolicy` | `DampedDiveCandidate` | `fatigue_multiplier in [0.05, 1.0]`; reverse profile blocked when `depth > prior + tol` |
 | `dive_policy_versioner` | `PolicyUpdateRequest` | `PolicyPublishReport` | SHA-256 16-hex `config_hash`; WAL atomic commit + downstream cache clear |
 | `diving_rerank_journal` | `RerankJournalEntry` | `JournalAggregateMetrics`, atomic run manifest JSON | Append-only SQLite WAL audit + JSON manifest parity |
+| `boat_booking` | `BoatTripSpec`, `BookingRequest`, `QuotaReallocationRequest` | `BoatAvailability`, `BookingReceipt`, `QuotaReallocationDecision`, `BoatSlateReconciliation` | Trip/booked/remaining seats exact; idempotent key returns identical `receipt_id`; concurrent last-seat confirms exactly one; `sum(effective)+held+unabsorbed == sum(planned)` |
 
 ## 2. Core Mathematical Formulations
 
@@ -40,6 +41,19 @@ In 28-digit `Decimal` arithmetic:
 $$q_k = \left\lfloor \frac{w_k}{\sum_j w_j} \cdot N \right\rfloor, \quad r_k = \frac{w_k}{\sum_j w_j} \cdot N - q_k$$
 Remaining $N - \sum_k q_k$ slots are distributed one-by-one in descending order of $(r_k, -k)$ respecting `[min_slots, max_slots]`, asserting $\sum_k \text{alloc}_k = N$.
 
+### 2.6 Boat-Trip Seat Reconciliation and Quota Spillover
+
+A boat trip $T$ publishes site inventories $s_i^{total}$ and a whole-boat capacity $C_T$; each confirmed receipt atomically increments `booked_seats` via conditional updates `booked + q <= total`. For a rerank with Hamilton plan $q_b$ over depth bands, the diver's certification opens bands $A(c)=\{b:\text{cap}(c)\ge \underline d_b\}$ (`OW=18`, `AOW=30`, `DEEP/RESCUE=40`, `TECH=65`). A planned slice is blocked when $q_b>0$ and $b\notin A(c)$ (with raw candidates in $b$ and no surviving eligible candidate giving `CERT_GATED_BLOCKED`).
+
+For each blocked band $b$:
+
+- If certified waitlist demand $W_b>0$ (waiting divers whose own cert covers $b$), the slice is **held** (`HOLD_FOR_WAITLIST`): $q_b^{eff}=0$ for this diver's slate and $h_b=q_b$ is reserved, so a shallow diver cannot crowd out waiting certified deep divers.
+- Otherwise the slice is **released** ($r_b=q_b$) and spilled to accessible bands with eligible bookable candidates and positive remaining seats, distributed by capped largest-remainder proportional to policy weights with per-destination absorption cap `eligible_site_count - effective_quota`.
+
+Conservation invariant: $\sum_b q_b^{eff} + \sum_b h_b + \sum_b u_b = \sum_b q_b$, where $u_b$ is unabsorbed overflow. Confirmed receipts are never mutated by this planning step; slate selection additionally restricts to sites with `remaining_seats > 0`.
+
+Concurrent confirmation uses a single `BEGIN IMMEDIATE` transaction with conditional capacity updates plus `UNIQUE(idempotency_key)`; a retry with a known key returns the stored receipt verbatim (`replayed=true`) with zero additional occupancy.
+
 ## 3. Degenerate & OOD Reason Codes
 
 | Code | Meaning | Handling |
@@ -51,3 +65,10 @@ Remaining $N - \sum_k q_k$ slots are distributed one-by-one in descending order 
 | `REVERSE_PROFILE_EXCEEDS_PRIOR_DEPTH` | Subsequent dive deeper than prior + tolerance | Utility zeroed unless `is_tech_schedule` |
 | `EMPTY_RELEVANT_SET` | `IDCG == 0` (zero relevant ground truth items) | Returns `ndcg_at_k=0.0`, `empty_relevant_count=1` |
 | `MASKED_PADDING` | `valid_mask` entry is `False` | Zeroed without affecting active items |
+| `CERT_GATED_BAND_EMPTY` | Diver's deep candidates all blocked by certification caps | Deep quota slice becomes a release candidate |
+| `HOLD_QUOTA_FOR_CERTIFIED_WAITLIST` | A certified diver is waiting for the blocked depth band | Quota held; not spilled to shallow sites |
+| `NO_CERTIFIED_WAITLIST_DEMAND` | No cert-eligible waiter for the band | Blocked quota may be reallocated |
+| `booking_sold_out` / `site_seats_exhausted` | Conditional seat update matched zero rows under concurrency | HTTP 409 `SeatCapacityExhaustedError`; exactly one last-seat winner |
+| `idempotency_key_payload_mismatch` | Same idempotency key reused with different booking fields | HTTP 409 `IdempotencyConflictError` |
+| `boat_trip_not_found` / `boat_site_not_registered` | Reference to an unregistered trip/site | HTTP 404 / 422 typed domain error |
+| `cert_not_eligible_for_site` | Booking a site deeper than the diver's cert cap | HTTP 422; seat increments rolled back |
