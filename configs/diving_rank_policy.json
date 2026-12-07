@@ -1,0 +1,110 @@
+{
+  "edition_id": "2026.12.01-reef-baseline",
+  "temperature": 1.15,
+  "energy_ood_cutoff": 8.5,
+  "mmr_lambda": 0.68,
+  "terrain_window_size": 3,
+  "max_consecutive_same_terrain": 2,
+  "default_total_slots": 10,
+  "cert_depth_caps_m": {
+    "OW": 18.0,
+    "AOW": 30.0,
+    "DEEP": 40.0,
+    "RESCUE": 40.0,
+    "TECH": 65.0
+  },
+  "terrain_quota_weights": {
+    "coral_reef": 0.34,
+    "wreck": 0.24,
+    "wall": 0.18,
+    "drift": 0.14,
+    "cave_cenote": 0.10
+  },
+  "depth_band_weights": {
+    "shallow_0_18m": 0.35,
+    "mid_18_30m": 0.35,
+    "deep_30_40m": 0.20,
+    "tech_40m_plus": 0.10
+  },
+  "tide_windows": [
+    {
+      "window_id": "morning_slack",
+      "start_min": 360,
+      "end_min": 540,
+      "optimal_offset_min": 90,
+      "sigma_min": 42.0,
+      "current_decay_rate": 0.38,
+      "vis_bonus_m": 4.5
+    },
+    {
+      "window_id": "midday_exchange",
+      "start_min": 540,
+      "end_min": 780,
+      "optimal_offset_min": 120,
+      "sigma_min": 55.0,
+      "current_decay_rate": 0.45,
+      "vis_bonus_m": 2.0
+    },
+    {
+      "window_id": "afternoon_slack",
+      "start_min": 780,
+      "end_min": 990,
+      "optimal_offset_min": 105,
+      "sigma_min": 40.0,
+      "current_decay_rate": 0.36,
+      "vis_bonus_m": 4.0
+    },
+    {
+      "window_id": "dusk_ebb",
+      "start_min": 990,
+      "end_min": 1140,
+      "optimal_offset_min": 60,
+      "sigma_min": 35.0,
+      "current_decay_rate": 0.52,
+      "vis_bonus_m": 1.0
+    }
+  ],
+  "safety_rules": [
+    {
+      "rule_id": "R_CERT_DEPTH_HARD_CAP",
+      "priority": 100,
+      "condition": "exceeds_cert_depth",
+      "action": "BLOCK",
+      "penalty": 0.0
+    },
+    {
+      "rule_id": "R_HIGH_CURRENT_OW_BLOCK",
+      "priority": 90,
+      "condition": "ow_strong_current",
+      "action": "BLOCK",
+      "penalty": 0.0
+    },
+    {
+      "rule_id": "R_CAVE_REQUIRES_DEEP_OR_TECH",
+      "priority": 85,
+      "condition": "overhead_cert_check",
+      "action": "DEMOTE",
+      "penalty": 0.55
+    },
+    {
+      "rule_id": "R_SURGE_WRECK_DAMPING",
+      "priority": 60,
+      "condition": "moderate_current_wreck",
+      "action": "DAMPEN",
+      "penalty": 0.25
+    },
+    {
+      "rule_id": "R_SLACK_BONUS_ALLOW",
+      "priority": 30,
+      "condition": "calm_slack_window",
+      "action": "ALLOW",
+      "penalty": 0.0
+    }
+  ],
+  "fatigue_policy": {
+    "min_surface_interval_min": 45,
+    "reverse_profile_tolerance_m": 2.0,
+    "transit_decay_per_hour": 0.12,
+    "nitrogen_decay_per_dive": 0.14
+  }
+}

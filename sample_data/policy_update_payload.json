@@ -1,0 +1,42 @@
+{
+  "edition_id": "2026.12.05-winter-spring-tide",
+  "reason": "Updated winter spring-tide windows and higher wreck/wall quota allocation",
+  "mmr_lambda": 0.62,
+  "terrain_window_size": 4,
+  "max_consecutive_same_terrain": 1,
+  "depth_band_weights": {
+    "shallow_0_18m": 0.25,
+    "mid_18_30m": 0.40,
+    "deep_30_40m": 0.25,
+    "tech_40m_plus": 0.10
+  },
+  "tide_windows": [
+    {
+      "window_id": "early_spring_slack",
+      "start_min": 330,
+      "end_min": 510,
+      "optimal_offset_min": 80,
+      "sigma_min": 38.0,
+      "current_decay_rate": 0.34,
+      "vis_bonus_m": 5.0
+    },
+    {
+      "window_id": "noon_flood",
+      "start_min": 510,
+      "end_min": 750,
+      "optimal_offset_min": 110,
+      "sigma_min": 50.0,
+      "current_decay_rate": 0.42,
+      "vis_bonus_m": 2.5
+    },
+    {
+      "window_id": "late_afternoon_slack",
+      "start_min": 750,
+      "end_min": 990,
+      "optimal_offset_min": 115,
+      "sigma_min": 40.0,
+      "current_decay_rate": 0.35,
+      "vis_bonus_m": 4.2
+    }
+  ]
+}
